@@ -1,6 +1,6 @@
 # jwks
 
-"Sign in with Google" for [BinX](https://binx-lang.org): this package fetches and keeps the public keys of Google, Auth0, Keycloak, Cognito and other sign-in services, and checks their tokens with [jwt](https://github.com/binx-packages/jwt). It also has the filter that protects your routes.
+For [BinX](https://binx-lang.org) programs whose visitors sign in with Google, Auth0, Keycloak, Cognito or another service: it checks the tokens those services give. It fetches their public keys and keeps them fresh, and [jwt](https://github.com/binx-packages/jwt) does the checking. It also has the filter that protects your routes.
 
 ```sh
 binx add github.com/binx-packages/jwks
