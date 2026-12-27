@@ -1,0 +1,79 @@
+/*
+  shop.bx: a Montreal café where people sign in with another service.
+
+    binx run shop.bx                                   shows the answers, with
+                                                       a pretend service
+    binx run shop.bx https://accounts.google.com ID    serves on port 8080,
+                                                       with a real one
+*/
+
+import http
+import jwks
+import jwt
+import os
+import time
+
+type Person {
+  sub: String
+  email: String = ""
+}
+
+fn list_orders(req: http.Request) -> http.Response! {
+  let person: Person = jwks.user(req)
+  http.text("the orders of {person.email}")
+}
+
+fn shop(service: String, client: String) -> http.Routes! {
+  // Protected in three lines: the rules, the routes, and the filter.
+  let auth = jwks.discover(service).audience(client).log(note)
+  auth.ready()?
+  http.routes().get("/orders", list_orders).around(auth.protect)
+}
+
+// The program's log says why; the visitor only gets a 401.
+fn note(e: Error) {
+  print("  log: {e.message}")
+}
+
+// ================================================================ the pretend service
+
+let HERE = "http://127.0.0.1:27640"
+
+// What Google and the others have: a page that says where the keys are, and
+// the keys.
+fn service(key: jwt.Key) -> ! {
+  let about = "\{\"issuer\":\"{HERE}\",\"jwks_uri\":\"{HERE}/keys\"\}"
+  http.routes()
+    .get("/.well-known/openid-configuration", fn(_req) => http.Response(200, "application/json", about, []))
+    .get("/keys", jwks.page(jwt.keys([key])?, 3600))
+    .serve(27640)
+}
+
+fn pretend(key: jwt.Key) {
+  service(key) catch e {
+    print("the service stopped: {e.message}")
+  }
+}
+
+fn show(app: http.Routes, token: String) {
+  let answer = app.answer(http.incoming("GET", "/orders").with_header("Authorization", "Bearer {token}"))
+  print("{answer.code} {answer.body}")
+}
+
+fn main() -> ! {
+  let args = os.args()
+  if args.len() == 2 {
+    shop(args[0], args[1])?.serve(8080)?
+    return
+  }
+
+  let key = jwt.generate("RS256")
+  spawn pretend(key)
+  time.sleep(200)
+
+  let app = shop(HERE, "montreal-shop")
+  let ana = jwt.claims(Person("1066", "ana@shop.example")).issuer(HERE)
+  show(app, ana.audience("montreal-shop").sign(key)?)
+  show(app, ana.audience("another-shop").sign(key)?)
+  show(app, "")
+}

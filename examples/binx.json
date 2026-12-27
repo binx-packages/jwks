@@ -1,0 +1,12 @@
+{
+  "name": "jwks_examples",
+  "dependencies": {
+    "jwks": "..",
+    "jwt": "github.com/binx-packages/jwt@0.1.0"
+  },
+  "permissions": {
+    "jwks": [
+      "network"
+    ]
+  }
+}
