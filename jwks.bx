@@ -1,0 +1,441 @@
+/*
+  jwks: the keys of sign-in services, fetched and kept, so that the jwt
+  package can check their tokens; and the filter that protects routes.
+
+    import jwks
+
+    let auth = jwks.discover("https://accounts.google.com").audience("your-client-id")
+    let orders = http.routes().get("/orders", list_orders).around(auth.protect)
+
+    // In a route:
+    let person: Person = jwks.user(req)
+
+  `auth` is a guard of the jwt package, with all its rules. This package is
+  apart because it uses the network, and the one that holds your secret keys
+  doesn't.
+
+  Contents:
+    - keys from an address: guard, remote and discover
+    - web requests: protect, user, page
+    - small helpers
+*/
+
+import http
+import json
+import jwt
+import time
+
+// ================================================================ keys from an address
+
+/*
+  How the keys of another server are fetched and kept. The defaults suit
+  Google, Auth0, Cognito, Okta, Microsoft and Keycloak.
+*/
+type Fetch {
+  // The whole fetch must end in this time, redirects included.
+  timeout_ms: Int = 10000
+
+  // The largest answer, and the most keys in it.
+  max_size: Int = 524288
+  max_keys: Int = 100
+
+  // How long the keys are kept: what the server says (`max-age`), within
+  // these two, or `keep_seconds` when it doesn't say.
+  keep_seconds: Int = 3600
+  least_seconds: Int = 300
+  most_seconds: Int = 86400
+
+  // Kept keys that are too old are still used this much longer while the
+  // server can't be reached.
+  stale_seconds: Int = 86400
+
+  // A token with a new `kid` makes the keys be fetched again, but not more
+  // often than this: anybody can send tokens with made-up names.
+  wait_seconds: Int = 30
+
+  // After a fetch that failed, the time to the next.
+  retry_seconds: Int = 5
+
+  // Requests that wait for a fetch at once; the others are told to try
+  // again later.
+  max_waiting: Int = 10000
+
+  redirects: Int = 3
+
+  // The algorithms to take, and the one of an RSA key that doesn't say.
+  algorithms: List[String] = jwt.PUBLIC_ALGORITHMS
+  rsa: String = "RS256"
+
+  // A file with your own certificate authority, "" for the system's.
+  ca_file: String = ""
+
+  // http:// is refused, except on this computer: whoever is on the way
+  // could give their own keys.
+  allow_http: Bool = false
+}
+
+/*
+  The keys of another server, fetched when they're first needed and kept.
+  One process keeps them for the whole program: make it once, when the
+  program starts.
+*/
+type Remote implements jwt.Keys {
+  address: String
+  settings: Fetch
+  box: Channel[Ask]
+
+  fn matching(self, alg: String, kid: String) -> List[jwt.Key]! {
+    self.ask(alg, kid)
+  }
+
+  fn ready(self) -> ! {
+    self.ask("", "")
+  }
+
+  private fn ask(self, alg: String, kid: String) -> List[jwt.Key]! {
+    let reply: Channel[List[jwt.Key]!] = channel()
+    self.box.send(Find(alg, kid, reply))
+    let late: List[jwt.Key]! = Unavailable("jwks: the keys of {self.address} didn't come in time", {"reason": "keys"})
+    reply.receive_within(self.settings.timeout_ms + 2000).value() ?? late
+  }
+
+  // Ends the process that keeps the keys: for a program that makes many.
+  fn close(self) {
+    self.box.send(Stop)
+  }
+}
+
+// What the process that keeps the keys is told.
+private enum Ask {
+  // The keys for a token; with "" as the algorithm, whether there are any.
+  Find(alg: String, kid: String, reply: Channel[List[jwt.Key]!])
+
+  // A fetch ended: the keys, how long to keep them, or what went wrong.
+  Fetched(keys: jwt.KeySet, keep_seconds: Int, problem: String)
+  Stop
+}
+
+/*
+  A guard for tokens signed with the keys at the address of a JSON Web Key
+  Set. Say who makes the tokens, and who you are:
+
+    let auth = jwks.guard("https://www.googleapis.com/oauth2/v3/certs")
+      .issuer("https://accounts.google.com")
+      .audience("your-client-id")
+*/
+fn guard(url: String) -> jwt.Guard! {
+  jwt.guard(remote(url)?)
+}
+
+// `guard`, with settings.
+fn guard_with(url: String, settings: Fetch) -> jwt.Guard! {
+  jwt.guard(remote_with(url, settings)?)
+}
+
+// The keys alone, for `jwt.guard` or `jwt.open`, and to `close` them.
+fn remote(url: String) -> Remote! {
+  remote_with(url, Fetch())
+}
+
+fn remote_with(url: String, settings: Fetch) -> Remote! {
+  check_address(url, settings)
+  start(url, "", settings)
+}
+
+/*
+  A guard for a sign-in service (OpenID Connect), from its name alone: its
+  keys are where `<issuer>/.well-known/openid-configuration` says, and a
+  token must be from it.
+
+    let auth = jwks.discover("https://accounts.google.com").audience("your-client-id")
+*/
+fn discover(issuer: String) -> jwt.Guard! {
+  discover_with(issuer, Fetch())
+}
+
+fn discover_with(issuer: String, settings: Fetch) -> jwt.Guard! {
+  check_address(issuer, settings)
+  jwt.guard(start(issuer, issuer, settings)?).issuer(issuer)
+}
+
+private fn start(address: String, issuer: String, settings: Fetch) -> Remote! {
+  let f = settings
+  if f.timeout_ms < 1 or f.max_size < 1 or f.max_keys < 1 or f.max_waiting < 1 or f.redirects < 0 {
+    bad_setting("a Fetch needs a timeout_ms, max_size, max_keys and max_waiting of 1 or more, and no negative redirects")?
+  }
+  if f.keep_seconds < 0 or f.least_seconds < 0 or f.most_seconds < f.least_seconds or f.stale_seconds < 0 or f.wait_seconds < 0 or f.retry_seconds < 0 {
+    bad_setting("the seconds of a Fetch can't be negative, nor most_seconds less than least_seconds")?
+  }
+  for a in settings.algorithms {
+    if not jwt.PUBLIC_ALGORITHMS.contains(a) {
+      bad_setting("the keys of another server can't be for {shown(a)}: they're public")?
+    }
+  }
+  let box: Channel[Ask] = channel()
+  spawn keep_keys(address, issuer, settings, box)
+  Remote(address, settings, box)
+}
+
+private fn check_address(url: String, settings: Fetch) -> ! {
+  if url.starts_with("https://") {
+    return
+  }
+  if not url.starts_with("http://") {
+    bad_setting("the address of the keys starts with https://, and this is {shown(url)}")?
+  }
+  let host = url.slice(7, url.len()).split("/").first() ?? ""
+  let name = host.split(":").first() ?? ""
+  let port = host.slice(name.len(), host.len())
+  let here = (name == "localhost" or name == "127.0.0.1") and (port == "" or (port.slice(1, port.len()).to_int() ?? 0) > 0)
+  if not here and not settings.allow_http {
+    bad_setting("{shown(url)} isn't https://: whoever is on the way could give their own keys")?
+  }
+}
+
+// A request that waits for the keys being fetched.
+private type Waiting {
+  alg: String
+  kid: String
+  reply: Channel[List[jwt.Key]!]
+}
+
+// The process that keeps the keys: it answers from what it has, and has
+// another process fetch, so that a slow server never holds up a known key.
+private fn keep_keys(address: String, issuer: String, f: Fetch, box: Channel[Ask]) {
+  var held = jwt.KeySet([])
+  var fresh_until = 0
+  var usable_until = 0
+  var next_try = 0
+  var fetching_until = 0
+  var problem = ""
+  var waiting: List[Waiting] = []
+
+  for message in box {
+    let now = now_ms()
+    match message {
+      Find(alg, kid, reply) -> {
+        let usable = held.list.len() > 0 and now < usable_until
+        let found = if usable { wanted(held, alg, kid) } else { [] }
+        let fetching = now < fetching_until
+        let start = not fetching and now >= next_try and (found.len() == 0 or now >= fresh_until)
+        if start {
+          fetching_until = now + f.timeout_ms + 1000
+          spawn fetch_keys(address, issuer, f, box)
+        }
+
+        if found.len() > 0 {
+          reply.send(found)
+        } else if (start or fetching) and waiting.len() < f.max_waiting {
+          waiting.push(Waiting(alg, kid, reply))
+        } else {
+          reply.send(answer_for(held, usable, alg, kid, address, problem))
+        }
+      }
+      Fetched(keys, keep_seconds, went_wrong) -> {
+        fetching_until = 0
+        problem = went_wrong
+        if went_wrong == "" {
+          held = keys
+          fresh_until = now + keep_seconds * 1000
+          usable_until = fresh_until + f.stale_seconds * 1000
+          next_try = now + f.wait_seconds * 1000
+        } else {
+          next_try = now + f.retry_seconds * 1000
+        }
+        for w in waiting {
+          w.reply.send(answer_for(held, now < usable_until, w.alg, w.kid, address, problem))
+        }
+        waiting = []
+      }
+      Stop -> return
+    }
+  }
+}
+
+// The keys to answer with, or why there are none: a `kid` that isn't among
+// the keys is the token's fault, no keys at all is the server's.
+private fn answer_for(held: jwt.KeySet, usable: Bool, alg: String, kid: String, address: String, problem: String) -> List[jwt.Key]! {
+  if not usable {
+    no_keys("the keys of {address} can't be had: {problem ?: "too many requests wait for them"}")?
+  }
+  wanted(held, alg, kid)
+}
+
+private fn wanted(held: jwt.KeySet, alg: String, kid: String) -> List[jwt.Key] {
+  alg == "" ? held.list : held.matching(alg, kid)
+}
+
+// Fetches the keys once, and tells the process that keeps them.
+private fn fetch_keys(address: String, issuer: String, f: Fetch, box: Channel[Ask]) {
+  let got: Got! = get_keys(address, issuer, f)
+  match got {
+    ok(g) -> box.send(Fetched(g.keys, g.keep_seconds, ""))
+    err(e) -> box.send(Fetched(jwt.KeySet([]), 0, e.message))
+  }
+}
+
+private type Got {
+  keys: jwt.KeySet
+  keep_seconds: Int
+}
+
+// What a sign-in service says of itself (OpenID Connect Discovery).
+private type Service {
+  issuer: String
+  jwks_uri: String
+}
+
+private fn get_keys(address: String, issuer: String, f: Fetch) -> Got! {
+  let end = now_ms() + f.timeout_ms
+  var url = address
+  if issuer != "" {
+    let base = if issuer.ends_with("/") { issuer.slice(0, issuer.len() - 1) } else { issuer }
+    let page = get(base + "/.well-known/openid-configuration", f, end)
+    let read: Service? = json.decode(page.body)
+    let service = read ?? Service("", "")
+    if service.issuer != issuer {
+      no_keys("the service calls itself {shown(service.issuer)}, not {shown(issuer)}: write the issuer letter for letter")?
+    }
+    url = service.jwks_uri
+  }
+
+  let answer = get(url, f, end)
+  let set = jwt.jwks_with(answer.body, jwt.SetRules(max_keys: f.max_keys, algorithms: f.algorithms, rsa: f.rsa))
+  Got(set, keep_for(answer.header_of("Cache-Control") ?? "", f))
+}
+
+// One page, before `end`. Each address of a redirect is checked too.
+private fn get(url: String, f: Fetch, end: Int) -> http.Response! {
+  var at = url
+  for _hop in 0..f.redirects + 1 {
+    check_address(at, f)
+    let rest = end - now_ms()
+    let left = rest > 0 ? rest : 1
+    var ask = http.timeout(left).connect_timeout(left).max_size(f.max_size).without_redirecting().accept_json()
+    if f.ca_file != "" {
+      ask = ask.with_ca(f.ca_file)
+    }
+    let answer = ask.get(at)
+    if answer.code == 200 {
+      return answer
+    }
+    let to = answer.header_of("Location") ?? ""
+    if not answer.redirect() or to == "" {
+      no_keys("{shown(at)} answered {answer.code}")?
+    }
+    at = to
+  }
+  Unavailable("jwks: more than {f.redirects} redirects", {"reason": "keys"})
+}
+
+// How long to keep the keys, from the server's Cache-Control.
+private fn keep_for(cache_control: String, f: Fetch) -> Int {
+  var seconds = f.keep_seconds
+  for part in cache_control.lower().split(",") {
+    let word = part.trim()
+    if word == "no-store" or word == "no-cache" {
+      return f.least_seconds
+    }
+    if word.starts_with("max-age=") {
+      seconds = word.slice(8, word.len()).to_int() ?? f.keep_seconds
+    }
+  }
+  if seconds < f.least_seconds {
+    return f.least_seconds
+  }
+  seconds > f.most_seconds ? f.most_seconds : seconds
+}
+
+// ================================================================ web requests
+
+/*
+  What a guard can do with a whole request, in the files that import this
+  package. It works for every guard, `jwt.guard(key)` too.
+*/
+extend jwt.Guard {
+  /*
+    Lets in only requests with a good token in `Authorization`, and keeps it
+    for the routes, which ask for it with `jwks.user(req)`:
+
+      http.routes().get("/orders", list_orders).around(auth.protect)
+
+    The visitor gets a plain 401 (403 for a scope, 503 when the keys can't be
+    had), and the guard's `log` the reason.
+  */
+  fn protect(self, req: http.Request, next: fn(http.Request) -> http.Response!) -> http.Response! {
+    pass(self, req.header("Authorization"), req, next)
+  }
+
+  /*
+    `protect` for a token that is somewhere else: `take` finds it.
+
+      .around(auth.protect_with(fn(req) => req.cookie("session").text()))
+
+    Forms of other sites send cookies along: keep the cookie `SameSite`, as
+    `http.Cookie` does by itself.
+  */
+  fn protect_with(self, take: fn(http.Request) -> String?) -> fn(http.Request, fn(http.Request) -> http.Response!) -> http.Response! {
+    fn(req, next) => pass(self, take(req), req, next)
+  }
+}
+
+private fn pass(auth: jwt.Guard, sent: String?, req: http.Request, next: fn(http.Request) -> http.Response!) -> http.Response! {
+  let t = auth.visitor(sent) catch e {
+    let failed: http.Response! = e
+    let answer = http.answer(failed)
+    return if answer.code == 401 { answer.with_header("WWW-Authenticate", auth.challenge(sent)) } else { answer }
+  }
+  next(req.with("jwt.token", json.encode(t)))
+}
+
+/*
+  The claims of a request that went through `protect`:
+
+    let person: Person = jwks.user(req)
+*/
+fn user[T](req: http.Request) -> T! {
+  token_of(req).read()
+}
+
+// The token of a request that went through `protect`.
+fn token_of(req: http.Request) -> jwt.Token! {
+  let kept: jwt.Token? = json.decode(req.note("jwt.token").text() ?? "")
+  match kept {
+    some(t) -> t
+    none -> error("jwks: this route isn't behind auth.protect: add .around(auth.protect) to its routes")
+  }
+}
+
+/*
+  A route that gives the public halves of your own keys, so that others can
+  check your tokens. They may keep them for this many seconds:
+
+    .get("/.well-known/jwks.json", jwks.page(set, 3600))
+*/
+fn page(set: jwt.KeySet, seconds: Int) -> fn(http.Request) -> http.Response! {
+  fn(_req: http.Request) -> http.Response! {
+    http.Response(200, "application/json", set.jwks()?, []).with_header("Cache-Control", "public, max-age={seconds}")
+  }
+}
+
+// ================================================================ small helpers
+
+// Text from outside for a message: in quotes, on one line, and not long.
+private fn shown(text: String) -> String {
+  if text.len() <= 100 {
+    return json.encode(text)
+  }
+  "{json.encode(text.to_bytes().slice(0, 100).to_string() ?? "?")} (cut)"
+}
+
+private fn bad_setting(what: String) -> ! {
+  return Invalid("jwks: {what}", {"reason": "settings"})
+}
+
+private fn no_keys(what: String) -> ! {
+  return Unavailable("jwks: {what}", {"reason": "keys"})
+}
+
+private fn now_ms() -> Int {
+  time.now().ns / 1_000_000
+}

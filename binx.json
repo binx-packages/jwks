@@ -1,0 +1,7 @@
+{
+  "name": "jwks",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "jwt": "github.com/binx-packages/jwt@0.1.0"
+  }
+}
