@@ -106,8 +106,8 @@ let auth = jwks.guard_with("https://shop.example/keys", jwks.Fetch(timeout_ms: 3
 | `retry_seconds` | 5 | The same, after one that failed |
 | `max_waiting` | 10000 | The most requests that wait for a fetch |
 | `redirects` | 3 | How many are followed |
-| `algorithms` | all but HMAC | The algorithms to take |
-| `rsa` | `"RS256"` | The algorithm of an RSA key that doesn't say its own |
+| `algorithms` | all but HMAC | The algorithms to take, as `[jwt.ES256]` |
+| `rsa` | `jwt.RS256` | The algorithm of an RSA key that doesn't say its own |
 | `ca_file` | `""` | A file with your own certificate authority |
 | `allow_http` | `false` | `http://` is refused, except for this computer: whoever is on the way could give their own keys |
 

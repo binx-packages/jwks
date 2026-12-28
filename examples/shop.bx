@@ -67,7 +67,7 @@ fn main() -> ! {
     return
   }
 
-  let key = jwt.generate("RS256")
+  let key = jwt.generate(jwt.RS256)
   spawn pretend(key)
   time.sleep(200)
 

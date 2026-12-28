@@ -23,7 +23,7 @@ private fn hello(req: http.Request) -> http.Response! {
 
 private fn about(req: http.Request) -> http.Response! {
   let t = jwks.token_of(req)
-  http.text("{t.subject} {t.algorithm} {t.key_id} {t.kind} {t.has_scope("orders")}")
+  http.text("{t.subject} {t.alg} {t.key_id} {t.kind} {t.has_scope("orders")}")
 }
 
 private fn ask(path: String, token: String) -> http.Request {
@@ -56,7 +56,7 @@ fn test_visitors_are_told_nothing() -> ! {
 
   // Expired, signed by someone else, or no token at all: the same answer.
   let old = jwt.claims(Session(user: 7)).claim("exp", 5).sign(key()?)
-  let theirs = jwt.sign(Session(user: 7), jwt.generate("HS256")?)
+  let theirs = jwt.sign(Session(user: 7), jwt.generate(jwt.HS256)?)
   for token in [old, theirs, "x"] {
     let answer = app.answer(ask("/hello", token))
     assert_eq(answer.code, 401)
@@ -87,7 +87,7 @@ fn test_the_log_is_told_everything() -> ! {
 }
 
 type Closed implements jwt.Keys {
-  fn matching(self, _alg: String, _kid: String) -> List[jwt.Key]! {
+  fn matching(self, _algorithm: jwt.Algorithm, _kid: String) -> List[jwt.Key]! {
     Unavailable("the database at 10.0.0.7 is down")
   }
 }
@@ -135,7 +135,7 @@ fn test_a_visitor_can_not_leave_the_notes() -> ! {
 }
 
 fn test_a_page_with_your_own_keys() -> ! {
-  let set = jwt.keys([jwt.generate("ES256")?, jwt.generate("EdDSA")?])
+  let set = jwt.keys([jwt.generate(jwt.ES256)?, jwt.generate(jwt.EdDSA)?])
   let app = http.routes().get("/.well-known/jwks.json", jwks.page(set, 600)).get("/secret", jwks.page(jwt.keys([key()?])?, 600))
   let answer = app.answer(http.incoming("GET", "/.well-known/jwks.json"))
   assert_eq(answer.code, 200)

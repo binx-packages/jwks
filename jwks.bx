@@ -63,8 +63,8 @@ type Fetch {
   redirects: Int = 3
 
   // The algorithms to take, and the one of an RSA key that doesn't say.
-  algorithms: List[String] = jwt.PUBLIC_ALGORITHMS
-  rsa: String = "RS256"
+  algorithms: List[jwt.Algorithm] = jwt.PUBLIC_ALGORITHMS
+  rsa: jwt.Algorithm? = jwt.RS256
 
   // A file with your own certificate authority, "" for the system's.
   ca_file: String = ""
@@ -84,15 +84,15 @@ type Remote implements jwt.Keys {
   settings: Fetch
   box: Channel[Ask]
 
-  fn matching(self, alg: String, kid: String) -> List[jwt.Key]! {
-    self.ask(alg, kid)
+  fn matching(self, algorithm: jwt.Algorithm, kid: String) -> List[jwt.Key]! {
+    self.ask(algorithm, kid)
   }
 
   fn ready(self) -> ! {
-    self.ask("", "")
+    self.ask(none, "")
   }
 
-  private fn ask(self, alg: String, kid: String) -> List[jwt.Key]! {
+  private fn ask(self, alg: jwt.Algorithm?, kid: String) -> List[jwt.Key]! {
     let reply: Channel[List[jwt.Key]!] = channel()
     self.box.send(Find(alg, kid, reply))
     let late: List[jwt.Key]! = Unavailable("jwks: the keys of {self.address} didn't come in time", {"reason": "keys"})
@@ -108,7 +108,7 @@ type Remote implements jwt.Keys {
 // What the process that keeps the keys is told.
 private enum Ask {
   // The keys for a token; with "" as the algorithm, whether there are any.
-  Find(alg: String, kid: String, reply: Channel[List[jwt.Key]!])
+  Find(alg: jwt.Algorithm?, kid: String, reply: Channel[List[jwt.Key]!])
 
   // A fetch ended: the keys, how long to keep them, or what went wrong.
   Fetched(keys: jwt.KeySet, keep_seconds: Int, problem: String)
@@ -168,7 +168,7 @@ private fn start(address: String, issuer: String, settings: Fetch) -> Remote! {
   }
   for a in settings.algorithms {
     if not jwt.PUBLIC_ALGORITHMS.contains(a) {
-      bad_setting("the keys of another server can't be for {shown(a)}: they're public")?
+      bad_setting("the keys of another server can't be for {a}: they're public")?
     }
   }
   let box: Channel[Ask] = channel()
@@ -194,7 +194,7 @@ private fn check_address(url: String, settings: Fetch) -> ! {
 
 // A request that waits for the keys being fetched.
 private type Waiting {
-  alg: String
+  alg: jwt.Algorithm?
   kid: String
   reply: Channel[List[jwt.Key]!]
 }
@@ -254,15 +254,18 @@ private fn keep_keys(address: String, issuer: String, f: Fetch, box: Channel[Ask
 
 // The keys to answer with, or why there are none: a `kid` that isn't among
 // the keys is the token's fault, no keys at all is the server's.
-private fn answer_for(held: jwt.KeySet, usable: Bool, alg: String, kid: String, address: String, problem: String) -> List[jwt.Key]! {
+private fn answer_for(held: jwt.KeySet, usable: Bool, alg: jwt.Algorithm?, kid: String, address: String, problem: String) -> List[jwt.Key]! {
   if not usable {
     no_keys("the keys of {address} can't be had: {problem ?: "too many requests wait for them"}")?
   }
   wanted(held, alg, kid)
 }
 
-private fn wanted(held: jwt.KeySet, alg: String, kid: String) -> List[jwt.Key] {
-  alg == "" ? held.list : held.matching(alg, kid)
+private fn wanted(held: jwt.KeySet, alg: jwt.Algorithm?, kid: String) -> List[jwt.Key] {
+  match alg {
+    some(a) -> held.matching(a, kid)
+    none -> held.list
+  }
 }
 
 // Fetches the keys once, and tells the process that keeps them.
